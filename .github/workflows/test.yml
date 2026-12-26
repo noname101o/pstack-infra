@@ -6,11 +6,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: opentofu/setup-opentofu@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_wrapper: false
-      - run: pip install pytest ansible-core ansible-lint
+      - run: pip install pytest pyyaml ansible-core ansible-lint
       - run: python3 -m pytest tests
+      - run: python3 skills/access-management/scripts/check-matrix examples/access/matrix.yaml
+      - run: shellcheck skills/ci-runners/scripts/runner-cleanup
       - run: tofu fmt -check -recursive examples
-      - run: ansible-lint examples/ansible/site.yml
+      - run: ansible-lint examples/ansible/site.yml examples/ansible/runner-cleanup.yml

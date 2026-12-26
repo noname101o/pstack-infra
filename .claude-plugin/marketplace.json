@@ -6,7 +6,7 @@
     {
       "name": "pstack",
       "source": "./",
-      "description": "Lauren Tan's pstack, extended for OpenTofu, Ansible and Linux system work."
+      "description": "Lauren Tan's pstack, extended for infrastructure work: OpenTofu, Ansible, runners, GPU hosts, access and security controls."
     }
   ]
 }

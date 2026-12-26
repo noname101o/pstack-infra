@@ -3,14 +3,23 @@
 
   tofu show -json tfplan | plan-gate [--expect no-destroy|no-changes] [--allow ADDRESS]
 
+Access changes (roles, groups, teams, policies) always fail unless allowed by address.
 Prints addresses and actions only, never values: plan JSON contains secrets.
 Exit 0: as expected. 1: the plan does more. 2: the input is not a usable plan.
 """
 import argparse
 import json
+import re
 import sys
 
 LOSSY = {"destroy", "replace", "forget"}
+# A new role assignment is only a "create", so access changes need their own check.
+ACCESS = re.compile(
+    r"role_assignment|role_definition|role_eligibility|_iam_|_access_policy|federated_identity|role_binding"
+    r"|^azuread_(group|app_role|directory_role|administrative_unit|application|service_principal|user|conditional)"
+    r"|^github_(team|membership|organization|repository_collaborator|enterprise|emu|app_installation"
+    r"|branch_protection|repository_ruleset|repository_deploy_key|actions_\w*(secret|permissions|oidc))"
+    r"|^kubernetes_(cluster_)?role")
 
 
 def classify(actions):
@@ -62,11 +71,12 @@ def main():
             if change.get("importing") and args.expect == "no-changes" and address not in args.allow:
                 failures += 1
             continue
-        bad = kind in LOSSY or kind.startswith("unknown") or args.expect == "no-changes"
+        access = bool(ACCESS.search(rc.get("type", "")))
+        bad = access or kind in LOSSY or kind.startswith("unknown") or args.expect == "no-changes"
         if bad and address in args.allow:
             note = "  (allowed)"
         elif bad:
-            note = "  <-- FAIL"
+            note = "  <-- FAIL: changes access" if access else "  <-- FAIL"
             failures += 1
         else:
             note = ""

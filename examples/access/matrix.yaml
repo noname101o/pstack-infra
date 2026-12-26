@@ -1,0 +1,21 @@
+# Made-up teams and names. Group membership lives in the identity provider, not here.
+teams:
+  ml:
+    azure:
+      - scope: rg-ml-dev
+        role: Contributor
+      - scope: rg-platform-prod
+        role: Reader
+    github:
+      - repo: training
+        permission: push
+  platform:
+    azure:
+      - scope: rg-platform-prod
+        role: Contributor
+        temporary: true
+        expires: 2099-01-31
+        reason: Migration. Replace with a narrower role.
+    github:
+      - repo: platform
+        permission: maintain

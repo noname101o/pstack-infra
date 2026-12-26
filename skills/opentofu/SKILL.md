@@ -29,7 +29,9 @@ tofu show -json tfplan | <this skill>/scripts/plan-gate --expect no-destroy
 |---|---|
 | `--expect no-changes` | nothing changes. Moves are allowed. Use for refactors. |
 | `--expect no-destroy` | nothing is destroyed, replaced or forgotten. The default. |
-| `--allow ADDRESS` | exempts one exact address the user agreed to lose. Repeatable. |
+| `--allow ADDRESS` | exempts one exact address the user agreed to. Repeatable. |
+
+Changes to roles, groups, teams and policies fail in both modes until you allow each address, because granting access is only a `create`. The gate knows access resources by type name, so it can miss an unusual one. Read the plan too.
 
 ## Write
 

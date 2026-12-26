@@ -2,8 +2,8 @@
 """Claude Code PreToolUse hook: block commands that change live infrastructure.
 
 Reads the hook JSON on stdin. Exit 0 allows, exit 2 blocks and tells the agent why.
-A seatbelt for mistakes, not a security boundary: scripts, Makefiles, SSH and cloud
-CLIs are out of its sight. Limit the agent's credentials too.
+A seatbelt for mistakes, not a security boundary: scripts, Makefiles, interactive SSH
+and other cloud CLIs are out of its sight. Limit the agent's credentials too.
 
 A human can turn it off for a sandbox by starting the agent with PSTACK_INFRA_GUARD=off.
 Setting that inside a command does nothing, because the hook runs in its own process.
@@ -20,11 +20,40 @@ TOFU_NESTED = {"state": {"mv", "rm", "push", "replace-provider"}, "workspace": {
 ANSIBLE_SAFE = {"--check", "--syntax-check", "--list-hosts", "--list-tasks", "--list-tags", "--version", "--help"}
 ANSIBLE_READ_MODULES = {"ping", "setup", "gather_facts", "debug", "stat", "service_facts", "package_facts", "slurp"}
 SHELLS = {"bash", "sh", "zsh", "dash"}
-WRAPPERS = {"sudo", "env", "time", "nohup", "timeout", "command", "exec", "xargs", "nice", "stdbuf", "builtin"}
+# Wrapper -> its short options that take a value.
+WRAPPERS = {"sudo": "ughpCTUDRr", "env": "uCS", "time": "fo", "nohup": "", "timeout": "ks", "command": "", "exec": "a",
+            "xargs": "nPILsdaE", "nice": "n", "stdbuf": "ioe", "builtin": ""}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 RISKY = re.compile(
     r"\b(?:tofu|terraform|terragrunt)\b.*\b(?:apply|destroy|import|taint|untaint|refresh|force-unlock|push|rm|mv)\b"
-    r"|\bansible(?:-playbook|-pull)?\s", re.S)
+    r"|\bansible(?:-playbook|-pull)?\s|\b(?:kubectl|helm|az|ssh)\s", re.S)
+KUBECTL_READS = {"get", "describe", "logs", "top", "explain", "diff", "version", "api-resources", "api-versions",
+                 "cluster-info", "config", "wait", "events", "kustomize", "options", "help", "completion", "plugin"}
+HELM_READS = {"list", "ls", "get", "status", "history", "template", "lint", "show", "search", "repo", "dependency",
+              "version", "env", "help", "pull", "package", "create", "diff", "verify", "plugin", "completion"}
+AZ_LOCAL = {"login", "logout", "config", "extension", "bicep", "version", "find", "upgrade", "feedback"}
+AZ_READ_VERB = re.compile(r"^(list|show|get|check|exists|query|what-if|validate|wait|download)(-|$)")
+AZ_SECRETS = {"keyvault secret show", "keyvault secret download", "account get-access-token", "acr credential show",
+              "storage account keys list", "storage account show-connection-string"}
+GH_ACCESS = re.compile(r"/(collaborators|memberships|teams|invitations|members|keys|secrets|outside_collaborators)(/|$)|^/?orgs/[^/]+$")
+SSH_VALUE_OPTIONS = "BbcDEeFIiJLlmOoPpQRSWw"
+REMOTE_ALWAYS = {"reboot", "shutdown", "poweroff", "halt", "rm", "rmdir", "dd", "shred", "truncate", "wipefs", "mv", "tee",
+                 "update-grub", "update-initramfs", "useradd", "usermod", "userdel", "passwd", "gpasswd", "chown", "chmod",
+                 "iptables", "ufw", "kill", "pkill", "killall", "modprobe", "rmmod"}
+REMOTE_READS = {
+    "apt": {"list", "show", "policy", "search", "changelog", "depends"},
+    "apt-get": {"changelog", "check"},
+    "apt-mark": {"showhold", "showmanual", "showauto"},
+    "systemctl": {"status", "show", "cat", "is-active", "is-enabled", "is-failed", "list-units", "list-timers",
+                  "list-unit-files", "list-dependencies", "list-sockets", "list-jobs"},
+    "docker": {"ps", "images", "inspect", "logs", "info", "version", "stats", "top", "diff", "port", "events", "history",
+               "system df", "system info", "image ls", "image inspect", "image history", "container ls",
+               "container inspect", "container logs", "container ps", "volume ls", "volume inspect", "network ls",
+               "network inspect", "compose ps", "compose logs", "compose config", "compose ls"},
+    "dkms": {"status"},
+    "snap": {"list", "info", "changes"},
+}
+REMOTE_READS["podman"] = REMOTE_READS["docker"]
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\s*$", re.S | re.M)
 
 
@@ -74,7 +103,137 @@ def check_ansible(name, args):
     return f"ad hoc ansible with the {module} module can change hosts"
 
 
-def check_words(words, depth):
+def positionals(args, value_flags):
+    """Arguments left after dropping flags and the values of the flags named."""
+    out, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in value_flags:
+            skip = True
+        elif not arg.startswith("-"):
+            out.append(arg)
+    return out
+
+
+def option(args, *names):
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+            if len(name) == 2 and arg.startswith(name) and len(arg) > 2 and not arg.startswith("--"):
+                return arg[2:].lstrip("=")
+    return None
+
+
+def check_kubectl(args):
+    plain = positionals(args, {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server",
+                               "--as", "--as-group", "--token", "-o", "--output", "-l", "--selector", "-f", "--filename"})
+    if not plain or "--help" in args or "-h" in args:
+        return None
+    verb, rest = plain[0], plain[1:]
+    if verb == "get" and any(re.match(r"secrets?(/|\.|,|$)", part) for r in rest for part in r.split(",")):
+        if (option(args, "-o", "--output") or "wide") not in ("wide", "name"):
+            return "it prints Kubernetes secrets into the conversation"
+    if verb in KUBECTL_READS or any(re.match(r"--dry-run(=(client|server))?$", a) for a in args):
+        return None
+    if (verb, *rest[:1]) in {("rollout", "status"), ("rollout", "history"), ("auth", "can-i"), ("auth", "whoami")}:
+        return None
+    return f"kubectl {verb} can change the cluster"
+
+
+def check_helm(args):
+    plain = positionals(args, {"-n", "--namespace", "--kube-context", "--kubeconfig"})
+    if not plain or plain[0] in HELM_READS or "--help" in args or "-h" in args:
+        return None
+    if any(re.match(r"--dry-run(=(client|server|true))?$", a) for a in args):
+        return None
+    return f"helm {plain[0]} changes the cluster"
+
+
+def check_az(args):
+    if "--help" in args or "-h" in args:
+        return None
+    path = []
+    for arg in args:
+        if arg.startswith("-"):
+            break
+        path.append(arg)
+    if not path or path[0] in AZ_LOCAL or path == ["account", "set"]:
+        return None
+    if " ".join(path) in AZ_SECRETS:
+        return f"az {' '.join(path)} prints a secret into the conversation"
+    if path[0] == "rest":
+        return None if (option(args, "--method", "-m") or "get").lower() == "get" else "az rest changes Azure"
+    return None if AZ_READ_VERB.match(path[-1]) else f"az {' '.join(path)} changes Azure"
+
+
+def check_gh(args):
+    if args[:2] == ["repo", "delete"]:
+        return "gh repo delete can't be undone"
+    if args[:1] != ["api"]:
+        return None
+    method = option(args, "-X", "--method")
+    sends = any(re.match(r"(-f|-F|--field|--raw-field|--input)", a) for a in args)
+    method = (method or ("POST" if sends else "GET")).upper()
+    plain = positionals(args[1:], {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header",
+                                   "-q", "--jq", "-t", "--template", "--hostname", "--cache", "-p", "--preview"})
+    path = plain[0].split("?")[0] if plain else ""
+    if method != "GET" and GH_ACCESS.search(path):
+        return "it changes who can access GitHub"
+    if method == "DELETE" and re.match(r"/?repos/[^/]+/[^/]+/?$", path):
+        return "deleting a repo can't be undone"
+    return None
+
+
+def check_ssh(args, depth):
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if len(args[i]) > 1 and args[i][-1] in SSH_VALUE_OPTIONS and len(args[i]) == 2 else 1
+    return check(" ".join(args[i + 1:]), depth + 1, remote=True) if i + 1 < len(args) else None
+
+
+def check_remote(name, args):
+    if name in REMOTE_ALWAYS or name.startswith(("mkfs", "grub-")):
+        return f"{name} changes a remote host"
+    if name == "sed" and any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args):
+        return "sed -i changes a file on a remote host"
+    if name == "nft" and not {"list", "-c", "--check"} & set(args):
+        return "nft changes a remote host"
+    if name == "dpkg" and any(re.match(r"(-[irP]$|--(install|remove|purge|configure))", a) for a in args):
+        return "dpkg changes a remote host"
+    if name not in REMOTE_READS or {"--help", "--version", "-s", "--simulate"} & set(args) and name.startswith("apt"):
+        return None
+    plain = positionals(args, {"-u", "-t", "-n", "-p", "-H", "--type", "--state", "-f", "--filter", "--format", "--tail"})
+    if not plain and name != "systemctl":
+        return None
+    if not plain or plain[0] in REMOTE_READS[name] or " ".join(plain[:2]) in REMOTE_READS[name]:
+        return None
+    return f"{name} {plain[0]} changes a remote host"
+
+
+def unwrap(name, words):
+    """Drop a wrapper's own options, so the first word left is the command it runs."""
+    values = WRAPPERS[name]
+    while words:
+        word = words[0]
+        if word.startswith("--"):
+            words.pop(0)
+            if word in ("--user", "--group", "--signal", "--kill-after", "--max-args", "--max-procs"):
+                words[:1] = []
+        elif word.startswith("-") and len(word) > 1:
+            words.pop(0)
+            if word[-1] in values and not re.search(f"[{values}].", word[1:]):
+                words[:1] = []
+        elif name == "timeout" and re.fullmatch(r"[\d.]+[smhd]?", word):
+            words.pop(0)
+        else:
+            return
+
+
+def check_words(words, depth, remote):
     words = list(words)
     while words:
         head = words[0]
@@ -82,11 +241,8 @@ def check_words(words, depth):
         if head in KEYWORDS or re.match(r"^\w+=", head):
             words.pop(0)
         elif name in WRAPPERS:
-            # Wrapper options vary, so scan ahead for a command we know.
             words.pop(0)
-            known = TOFU | SHELLS | {"ansible", "ansible-playbook", "ansible-pull", "ansible-console"}
-            while words and os.path.basename(words[0]) not in known:
-                words.pop(0)
+            unwrap(name, words)
         else:
             break
     if not words:
@@ -95,10 +251,10 @@ def check_words(words, depth):
     if name in SHELLS:
         for i, arg in enumerate(args[:-1]):
             if re.fullmatch(r"-[a-z]*c", arg):
-                return check(args[i + 1], depth + 1)
+                return check(args[i + 1], depth + 1, remote)
         return None
     if name == "eval":
-        return check(" ".join(args), depth + 1)
+        return check(" ".join(args), depth + 1, remote)
     if name in TOFU:
         if "-help" in args or "--help" in args:
             return None
@@ -115,10 +271,20 @@ def check_words(words, depth):
         return None
     if name in ("ansible", "ansible-playbook", "ansible-pull", "ansible-console"):
         return check_ansible(name, args)
-    return None
+    if name == "kubectl":
+        return check_kubectl(args)
+    if name == "helm":
+        return check_helm(args)
+    if name == "az":
+        return check_az(args)
+    if name == "gh":
+        return check_gh(args)
+    if name == "ssh":
+        return check_ssh(args, depth)
+    return check_remote(name, args) if remote else None
 
 
-def check(command, depth=0):
+def check(command, depth=0, remote=False):
     """Return why the command is blocked, or None."""
     if depth > 5:
         return "the command is nested too deeply to check"
@@ -128,12 +294,12 @@ def check(command, depth=0):
     except ValueError:
         return "the command could not be parsed and looks like it changes infrastructure" if RISKY.search(command) else None
     for words in parts:
-        reason = check_words(words, depth)
+        reason = check_words(words, depth, remote)
         if reason:
             return reason
         for word in words:
             for inner in re.findall(r"\$\((.+)\)|`([^`]+)`", word, re.S):
-                reason = check(inner[0] or inner[1], depth + 1)
+                reason = check(inner[0] or inner[1], depth + 1, remote)
                 if reason:
                     return reason
     return None
@@ -150,7 +316,7 @@ def main():
     if reason is None:
         return 0
     print(f"infra-guard blocked this: {reason}. Don't rephrase it to get past the guard. "
-          "Show the user the target, the plan summary and the exact command, and let them run it.", file=sys.stderr)
+          "Show the user the target, the effect and the exact command, and let them run it.", file=sys.stderr)
     return 2
 
 

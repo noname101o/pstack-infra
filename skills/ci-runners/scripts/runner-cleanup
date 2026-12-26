@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Remove old, unused Docker images and build cache when a runner's disk fills up.
+#
+#   runner-cleanup [--apply] [--threshold 80] [--older-than 168h] [--path /var/lib/docker]
+#                  [--busy-pattern 'Runner\.Worker']
+#
+# Dry run by default. Never touches volumes, containers, or images labelled "keep".
+# Exit 0: disk is below the threshold. 1: still over it, so alert on this. 2: bad usage.
+set -euo pipefail
+
+apply=false threshold=80 older_than=168h path=/var/lib/docker busy='Runner\.Worker'
+
+die() { echo "runner-cleanup: $1" >&2; exit 2; }
+
+while (($#)); do
+  case $1 in
+    --apply) apply=true; shift ;;
+    --threshold|--older-than|--path|--busy-pattern)
+      (($# >= 2)) || die "$1 needs a value"
+      case $1 in
+        --threshold) threshold=$2 ;;
+        --older-than) older_than=$2 ;;
+        --path) path=$2 ;;
+        --busy-pattern) busy=$2 ;;
+      esac
+      shift 2 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+[[ $threshold =~ ^[1-9][0-9]?$ ]] || die "--threshold must be 1 to 99"
+[[ $older_than =~ ^[1-9][0-9]*[hm]$ ]] || die "--older-than must look like 168h"
+[[ -d $path ]] || die "$path does not exist"
+
+usage() { df --output=pcent -- "$path" | tail -n 1 | tr -dc '0-9'; }
+
+before=$(usage)
+if ((before < threshold)); then
+  echo "disk ${before}% used, below ${threshold}%. Nothing to do."
+  exit 0
+fi
+
+# Own PID excluded: the pattern is in this script's arguments too.
+running=$(pgrep -f -- "$busy" | grep -vx "$$" || true)
+if [[ -n $running ]]; then
+  echo "disk ${before}% used, but a job is running. Skipped." >&2
+  exit 1
+fi
+
+if ! $apply; then
+  echo "disk ${before}% used, over ${threshold}%. Dry run. Would remove images and build cache older than ${older_than}."
+  docker system df
+  exit 1
+fi
+
+docker builder prune --force --filter "until=${older_than}"
+docker image prune --all --force --filter "until=${older_than}" --filter "label!=keep"
+
+after=$(usage)
+echo "disk ${before}% -> ${after}% used."
+if ((after >= threshold)); then
+  echo "runner-cleanup: still over ${threshold}%. Something else fills this disk." >&2
+  exit 1
+fi
