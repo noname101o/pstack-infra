@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Fail unless an Ansible run changed nothing. Pipe in a second run's output.
+
+  ansible-playbook site.yml -i throwaway | recap-gate
+
+Exit 0: every host reports changed=0, failed=0, unreachable=0. 1: some host does not.
+2: no hosts in the recap, so the run proves nothing.
+"""
+import re
+import sys
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+HOST = re.compile(r"^(\S+)\s*:\s+(ok=\d+.*)$")
+
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__)
+        return 0 if sys.argv[1] in ("-h", "--help") else 2
+    in_recap, hosts, bad = False, 0, 0
+    for raw in sys.stdin:
+        sys.stdout.write(raw)
+        line = ANSI.sub("", raw).rstrip()
+        if line.startswith("PLAY RECAP"):
+            in_recap = True
+            continue
+        match = HOST.match(line) if in_recap else None
+        if not match:
+            continue
+        hosts += 1
+        counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", match[2])}
+        wrong = [f"{k}={counts[k]}" for k in ("changed", "failed", "unreachable") if counts.get(k)]
+        if wrong:
+            bad += 1
+            print(f"recap-gate: {match[1]} {' '.join(wrong)}")
+    if not hosts:
+        print("recap-gate: no hosts in the recap. Nothing was proved.", file=sys.stderr)
+        return 2
+    print(f"recap-gate: {'FAIL' if bad else 'PASS'} ({hosts} hosts, {bad} not converged)")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

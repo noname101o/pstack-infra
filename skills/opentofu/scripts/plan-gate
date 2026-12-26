@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Fail when an OpenTofu/Terraform plan does more than expected.
+
+  tofu show -json tfplan | plan-gate [--expect no-destroy|no-changes] [--allow ADDRESS]
+
+Prints addresses and actions only, never values: plan JSON contains secrets.
+Exit 0: as expected. 1: the plan does more. 2: the input is not a usable plan.
+"""
+import argparse
+import json
+import sys
+
+LOSSY = {"destroy", "replace", "forget"}
+
+
+def classify(actions):
+    if "delete" in actions:
+        return "replace" if "create" in actions else "destroy"
+    if "forget" in actions:
+        return "forget"
+    if actions in (["no-op"], ["read"]):
+        return None
+    if actions in (["create"], ["update"]):
+        return actions[0]
+    return "unknown (" + ",".join(actions) + ")"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("plan", nargs="?", default="-", help="plan JSON file, or - for stdin")
+    p.add_argument("--expect", choices=["no-destroy", "no-changes"], default="no-destroy")
+    p.add_argument("--allow", action="append", default=[], metavar="ADDRESS")
+    args = p.parse_args()
+
+    try:
+        if args.plan == "-":
+            plan = json.load(sys.stdin)
+        else:
+            with open(args.plan, encoding="utf-8") as f:
+                plan = json.load(f)
+    except (OSError, ValueError):
+        print("plan-gate: input is not JSON. Pipe in `tofu show -json <planfile>`.", file=sys.stderr)
+        return 2
+    # State JSON also parses, and would look like an empty plan.
+    if not isinstance(plan, dict) or "planned_values" not in plan:
+        print("plan-gate: input is not a plan.", file=sys.stderr)
+        return 2
+    if plan.get("errored"):
+        print("plan-gate: the plan errored, so it is incomplete.", file=sys.stderr)
+        return 2
+
+    failures = 0
+    for rc in plan.get("resource_changes", []):
+        change = rc["change"]
+        kind = classify(change["actions"])
+        address = rc["address"]
+        if rc.get("previous_address"):
+            print(f"  move     {rc['previous_address']} -> {address}")
+        if change.get("importing"):
+            print(f"  import   {address}")
+        if kind is None:
+            if change.get("importing") and args.expect == "no-changes" and address not in args.allow:
+                failures += 1
+            continue
+        bad = kind in LOSSY or kind.startswith("unknown") or args.expect == "no-changes"
+        if bad and address in args.allow:
+            note = "  (allowed)"
+        elif bad:
+            note = "  <-- FAIL"
+            failures += 1
+        else:
+            note = ""
+        print(f"  {kind:<8} {address}{note}")
+
+    for name, change in (plan.get("output_changes") or {}).items():
+        if change["actions"] != ["no-op"]:
+            bad = args.expect == "no-changes" and f"output.{name}" not in args.allow
+            failures += bad
+            print(f"  output   {name}{'  <-- FAIL' if bad else ''}")
+
+    drift = [d["address"] for d in plan.get("resource_drift", []) if d["change"]["actions"] != ["no-op"]]
+    if drift:
+        print("  drift outside this code: " + ", ".join(drift))
+
+    print(f"plan-gate: {'FAIL' if failures else 'PASS'} ({args.expect}, {failures} unexpected)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

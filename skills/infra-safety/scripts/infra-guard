@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook: block commands that change live infrastructure.
+
+Reads the hook JSON on stdin. Exit 0 allows, exit 2 blocks and tells the agent why.
+A seatbelt for mistakes, not a security boundary: scripts, Makefiles, SSH and cloud
+CLIs are out of its sight. Limit the agent's credentials too.
+
+A human can turn it off for a sandbox by starting the agent with PSTACK_INFRA_GUARD=off.
+Setting that inside a command does nothing, because the hook runs in its own process.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+
+TOFU = {"tofu", "terraform", "terragrunt"}
+TOFU_WRITES = {"apply", "destroy", "import", "refresh", "taint", "untaint", "force-unlock"}
+TOFU_NESTED = {"state": {"mv", "rm", "push", "replace-provider"}, "workspace": {"delete"}}
+ANSIBLE_SAFE = {"--check", "--syntax-check", "--list-hosts", "--list-tasks", "--list-tags", "--version", "--help"}
+ANSIBLE_READ_MODULES = {"ping", "setup", "gather_facts", "debug", "stat", "service_facts", "package_facts", "slurp"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+WRAPPERS = {"sudo", "env", "time", "nohup", "timeout", "command", "exec", "xargs", "nice", "stdbuf", "builtin"}
+KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
+RISKY = re.compile(
+    r"\b(?:tofu|terraform|terragrunt)\b.*\b(?:apply|destroy|import|taint|untaint|refresh|force-unlock|push|rm|mv)\b"
+    r"|\bansible(?:-playbook|-pull)?\s", re.S)
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\s*$", re.S | re.M)
+
+
+def strip_heredocs(command):
+    """Heredoc bodies are data, unless a shell reads them."""
+    def replace(match):
+        line = command[command.rfind("\n", 0, match.start()) + 1:match.start()] + match[3]
+        if re.search(r"\b(?:bash|sh|zsh|dash|ssh)\b", line):
+            return "\n" + match[0].split("\n", 1)[1]
+        return match[3]
+    return HEREDOC.sub(replace, command)
+
+
+def segments(command):
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    current = []
+    for token in lexer:
+        if token and set(token) <= set(";&|()\n"):
+            yield current
+            current = []
+        else:
+            current.append(token)
+    yield current
+
+
+
+def check_ansible(name, args):
+    if ANSIBLE_SAFE & set(args) or "-h" in args or any(re.fullmatch(r"-[CDvbkK]*C[CDvbkK]*", a) for a in args):
+        return None
+    if name in ("ansible-pull", "ansible-console"):
+        return f"{name} changes hosts"
+    if name == "ansible-playbook":
+        return "ansible-playbook without --check changes hosts"
+    module = "command"
+    for i, arg in enumerate(args):
+        if arg in ("-m", "--module-name") and i + 1 < len(args):
+            module = args[i + 1]
+        elif arg.startswith("--module-name="):
+            module = arg.split("=", 1)[1]
+        elif re.match(r"-m\w", arg):
+            module = arg[2:]
+    if module.split(".")[-1] in ANSIBLE_READ_MODULES:
+        return None
+    return f"ad hoc ansible with the {module} module can change hosts"
+
+
+def check_words(words, depth):
+    words = list(words)
+    while words:
+        head = words[0]
+        name = os.path.basename(head)
+        if head in KEYWORDS or re.match(r"^\w+=", head):
+            words.pop(0)
+        elif name in WRAPPERS:
+            # Wrapper options vary, so scan ahead for a command we know.
+            words.pop(0)
+            known = TOFU | SHELLS | {"ansible", "ansible-playbook", "ansible-pull", "ansible-console"}
+            while words and os.path.basename(words[0]) not in known:
+                words.pop(0)
+        else:
+            break
+    if not words:
+        return None
+    name, args = os.path.basename(words[0]), words[1:]
+    if name in SHELLS:
+        for i, arg in enumerate(args[:-1]):
+            if re.fullmatch(r"-[a-z]*c", arg):
+                return check(args[i + 1], depth + 1)
+        return None
+    if name == "eval":
+        return check(" ".join(args), depth + 1)
+    if name in TOFU:
+        if "-help" in args or "--help" in args:
+            return None
+        plain = [a for a in args if not a.startswith("-")]
+        # Terragrunt nests the real command: `run --all apply`, `run-all apply`.
+        while name == "terragrunt" and plain and plain[0] in ("run", "run-all", "stack"):
+            plain.pop(0)
+        if not plain:
+            return None
+        if plain[0] in TOFU_WRITES:
+            return f"{name} {plain[0]} changes live infrastructure or its state"
+        if len(plain) > 1 and plain[1] in TOFU_NESTED.get(plain[0], ()):
+            return f"{name} {plain[0]} {plain[1]} rewrites state"
+        return None
+    if name in ("ansible", "ansible-playbook", "ansible-pull", "ansible-console"):
+        return check_ansible(name, args)
+    return None
+
+
+def check(command, depth=0):
+    """Return why the command is blocked, or None."""
+    if depth > 5:
+        return "the command is nested too deeply to check"
+    command = strip_heredocs(command.replace("\\\n", " "))
+    try:
+        parts = list(segments(command))
+    except ValueError:
+        return "the command could not be parsed and looks like it changes infrastructure" if RISKY.search(command) else None
+    for words in parts:
+        reason = check_words(words, depth)
+        if reason:
+            return reason
+        for word in words:
+            for inner in re.findall(r"\$\((.+)\)|`([^`]+)`", word, re.S):
+                reason = check(inner[0] or inner[1], depth + 1)
+                if reason:
+                    return reason
+    return None
+
+
+def main():
+    if os.environ.get("PSTACK_INFRA_GUARD") == "off":
+        return 0
+    try:
+        command = json.load(sys.stdin)["tool_input"]["command"]
+    except (ValueError, KeyError, TypeError):
+        return 0
+    reason = check(command)
+    if reason is None:
+        return 0
+    print(f"infra-guard blocked this: {reason}. Don't rephrase it to get past the guard. "
+          "Show the user the target, the plan summary and the exact command, and let them run it.", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

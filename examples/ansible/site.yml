@@ -1,0 +1,19 @@
+---
+- name: Write an app config
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    app_dir: /tmp/pstack-infra-example
+  tasks:
+    - name: Create the config directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Write the config
+      ansible.builtin.copy:
+        content: "port=8080\n"
+        dest: "{{ app_dir }}/app.conf"
+        mode: "0644"

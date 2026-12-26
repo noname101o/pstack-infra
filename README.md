@@ -1,3 +1,73 @@
+<!-- infra:start: this section is specific to pstack-infra. Everything after infra:end is the upstream README, unchanged. -->
+# pstack-infra
+
+An unofficial infrastructure edition of [pstack](https://github.com/cursor/plugins/tree/main/pstack) by Lauren Tan (poteto), for OpenTofu, Ansible and Linux system work. It is built from Cursor's official repo, with pstack's original commit history. Not affiliated with Lauren Tan or Cursor.
+
+**The agent plans. You apply.**
+
+## What it adds
+
+| Skill | For |
+|---|---|
+| [`infra-safety`](./skills/infra-safety/SKILL.md) | What the agent may run, and what always waits for you |
+| [`opentofu`](./skills/opentofu/SKILL.md) | Modules, plans, state moves, imports. Ships `plan-gate` |
+| [`ansible`](./skills/ansible/SKILL.md) | Playbooks, roles, idempotence. Ships `recap-gate` |
+| [`system-config`](./skills/system-config/SKILL.md) | Shell scripts, systemd, SSH, sudoers, firewall |
+
+`/poteto-mode` gains three playbooks: [infra change](./skills/poteto-mode/playbooks/infra-change.md), [state refactor](./skills/poteto-mode/playbooks/state-refactor.md) and [drift](./skills/poteto-mode/playbooks/drift.md).
+
+It also changes one upstream rule. Phrases like "don't stop" or "going to bed" never permit an apply. Everything else from pstack is still here.
+
+## Install
+
+In Claude Code:
+
+```bash
+/plugin marketplace add noname101o/pstack-infra
+/plugin install pstack@pstack-infra
+```
+
+The plugin keeps the name `pstack`, so uninstall upstream pstack first. Commands are `/pstack:poteto-mode` and so on.
+
+Skills that use Cursor names point Claude Code to [this adapter](./docs/harness/claude-code.md), as in the official Claude Code build.
+
+## The guard
+
+In Claude Code, a hook blocks `tofu apply`, `destroy`, state edits, and `ansible-playbook` without `--check`. It needs `python3`. For a sandbox, start the agent with `PSTACK_INFRA_GUARD=off`.
+
+It catches mistakes, not determined workarounds. It can't see inside scripts, Makefiles, SSH sessions or cloud CLIs, and it doesn't block `tofu test`, which can create real resources. **Give the agent credentials that can plan but not apply.**
+
+## The gates
+
+```bash
+tofu show -json tfplan | skills/opentofu/scripts/plan-gate --expect no-changes
+ansible-playbook site.yml -i throwaway | skills/ansible/scripts/recap-gate
+```
+
+`plan-gate` fails on destroys and replacements, or on any change at all with `no-changes`. It never prints values. `recap-gate` fails if a second run changed anything.
+
+## Try it
+
+```
+/pstack:poteto-mode extract the vpc resources into a module. no applies. done means every workspace plans with no changes.
+```
+
+## Update from upstream
+
+See [UPSTREAM.md](./UPSTREAM.md).
+
+## Develop
+
+```bash
+pip install pytest ansible-core
+python3 -m pytest tests
+```
+
+Tests that need `tofu` or `ansible-playbook` skip when it is missing. MIT licensed, like upstream.
+<!-- infra:end -->
+
+---
+
 # pstack
 
 i'm [poteto](https://x.com/poteto). i'm not a president or ceo, but i've worked with millions of lines of code at Meta, Netflix, and Cursor. i'm also on the react core team where i help build and maintain react compiler.

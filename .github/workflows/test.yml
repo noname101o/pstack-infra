@@ -1,0 +1,16 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_wrapper: false
+      - run: pip install pytest ansible-core ansible-lint
+      - run: python3 -m pytest tests
+      - run: tofu fmt -check -recursive examples
+      - run: ansible-lint examples/ansible/site.yml

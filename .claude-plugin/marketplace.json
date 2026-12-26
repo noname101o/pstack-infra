@@ -1,0 +1,12 @@
+{
+  "name": "pstack-infra",
+  "owner": { "name": "pstack-infra" },
+  "description": "An unofficial infrastructure fork of pstack.",
+  "plugins": [
+    {
+      "name": "pstack",
+      "source": "./",
+      "description": "Lauren Tan's pstack, extended for OpenTofu, Ansible and Linux system work."
+    }
+  ]
+}

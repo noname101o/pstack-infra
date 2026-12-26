@@ -1,0 +1,8 @@
+{
+  "name": "pstack",
+  "version": "0.15.51-infra.1",
+  "description": "Lauren Tan's pstack, extended for OpenTofu, Ansible and Linux system work.",
+  "author": { "name": "Lauren Tan" },
+  "license": "MIT",
+  "hooks": "./hooks/claude-code.json"
+}

@@ -1,3 +1,11 @@
 node_modules/
 .DS_Store
 *.log
+
+# infra
+__pycache__/
+.pytest_cache/
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
