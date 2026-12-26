@@ -1,7 +1,7 @@
 {
   "name": "pstack",
-  "version": "0.15.51-infra.2",
-  "description": "Lauren Tan's pstack, extended for infrastructure work: OpenTofu, Ansible, runners, GPU hosts, access and security controls.",
+  "version": "0.15.51-infra.3",
+  "description": "Lauren Tan's pstack, extended for infrastructure work: OpenTofu, Ansible, runners, GPU hosts, access and security controls, with an autopilot you control.",
   "author": { "name": "Lauren Tan" },
   "license": "MIT",
   "hooks": "./hooks/claude-code.json"

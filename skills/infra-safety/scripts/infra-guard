@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook: block commands that change live infrastructure.
+"""Claude Code PreToolUse hook: decide which commands may change live infrastructure.
+
+By default none. With an autopilot policy, the ones a human listed run without asking:
+see skills/infra-autopilot/SKILL.md. Everything else is blocked.
 
 Reads the hook JSON on stdin. Exit 0 allows, exit 2 blocks and tells the agent why.
 A seatbelt for mistakes, not a security boundary: scripts, Makefiles, interactive SSH
@@ -11,8 +14,11 @@ Setting that inside a command does nothing, because the hook runs in its own pro
 import json
 import os
 import re
+import pathlib
 import shlex
+import subprocess
 import sys
+import time
 
 TOFU = {"tofu", "terraform", "terragrunt"}
 TOFU_WRITES = {"apply", "destroy", "import", "refresh", "taint", "untaint", "force-unlock"}
@@ -305,17 +311,173 @@ def check(command, depth=0, remote=False):
     return None
 
 
+CONFIG = pathlib.Path(os.environ.get("PSTACK_INFRA_CONFIG") or "~/.config/pstack-infra").expanduser()
+PLAN_GATE = pathlib.Path(__file__).resolve().parents[2] / "opentofu/scripts/plan-gate"
+APPLY_FLAGS = re.compile(r"^-(input=false|no-color|compact-warnings|lock-timeout=\w+|parallelism=\d+)$")
+# Never on autopilot, even when listed: data loss, access, secrets, state, kernels and drivers.
+NEVER = re.compile(
+    r"(^|[\s/;|&'\"])(rm|rmdir|dd|shred|truncate|wipefs|mkfs\S*|user(add|del|mod)|g?passwd|visudo|delete|destroy|uninstall"
+    r"|state|force-unlock|az|gh|secrets?|vault|volumes?|--volumes|dkms|update-grub|grub-\S+|linux-(image|modules)\S*|\S*nvidia\S*)"
+    r"(?=$|[\s;|&'\"])", re.I)
+READERS = {"cat", "ls", "head", "tail", "jq", "less", "grep", "stat", "wc"}
+
+
+class Refused(Exception):
+    """Autopilot does not cover this command. The message says why."""
+
+
+def run(args, cwd, stdin=None):
+    try:
+        return subprocess.run(args, cwd=cwd, input=stdin, text=True, capture_output=True, timeout=150)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused(f"{args[0]} could not be run: {error.__class__.__name__}")
+
+
+def load_policy():
+    """Return the policy, or None when no human has turned autopilot on."""
+    path = CONFIG / "autopilot.json"
+    if not path.exists():
+        return None
+    if (CONFIG / "STOP").exists():
+        raise Refused(f"autopilot is stopped. A human restarts it by removing {CONFIG / 'STOP'}")
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+        limit = policy["max_per_day"]
+        ok = (isinstance(limit, int) and limit >= 0 and set(policy) <= {"max_per_day", "trunk", "tofu_apply", "commands"}
+              and all(set(z) <= {"dir", "workspaces"} and z["dir"] for z in policy.get("tofu_apply", []))
+              and all(set(c) == {"dir", "run"} for c in policy.get("commands", [])))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise Refused(f"{path} is not a valid policy, so autopilot is off")
+    return policy
+
+
+def real(path, base="/"):
+    return (pathlib.Path(base) / pathlib.Path(path).expanduser()).resolve()
+
+
+def runs_today():
+    try:
+        lines = (CONFIG / "autopilot.log").read_text(encoding="utf-8").splitlines()
+        return sum(json.loads(line)["time"] > time.time() - 86400 for line in lines)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Refused("the autopilot log can't be read, so the daily limit can't be checked")
+
+
+def autopilot_apply(tool, args, cwd, policy):
+    chdir = [a.split("=", 1)[1] for a in args if a.startswith("-chdir=")]
+    args = [a for a in args if not a.startswith("-chdir=")]
+    if not args or args[0] != "apply" or len(chdir) > 1:
+        raise Refused("autopilot only covers apply")
+    plans = [a for a in args[1:] if not APPLY_FLAGS.match(a)]
+    if len(plans) != 1 or plans[0].startswith("-"):
+        raise Refused("autopilot only applies one saved plan file, such as `tofu apply tfplan`")
+    folder = real(chdir[0] if chdir else ".", cwd)
+    zone = next((z for z in policy.get("tofu_apply", []) if real(z["dir"]) == folder), None)
+    if zone is None:
+        raise Refused(f"{folder} is not a tofu_apply directory in the policy")
+    if not (folder / plans[0]).is_file():
+        raise Refused("the plan file does not exist")
+    # A plan remembers its workspace, and apply follows the plan. So every workspace here must be allowed.
+    listed = run([tool, "workspace", "list"], folder)
+    names = {line.strip("* \t") for line in listed.stdout.splitlines()} - {""}
+    extra = names - set(zone.get("workspaces", ["default"]))
+    if listed.returncode or not names or extra:
+        raise Refused("the directory has workspaces outside the policy: " + (", ".join(sorted(extra)) or "unknown"))
+    shown = run([tool, "show", "-json", plans[0]], folder)
+    if shown.returncode:
+        raise Refused("the plan can't be read")
+    gate = run([sys.executable, str(PLAN_GATE), "--expect", "no-destroy"], folder, shown.stdout)
+    if gate.returncode:
+        raise Refused("the plan does more than autopilot allows:\n" + (gate.stdout or gate.stderr).rstrip())
+
+
+def autopilot_command(words, cwd, policy):
+    entry = next((c for c in policy.get("commands", []) if shlex.split(c["run"]) == words and real(c["dir"]) == real(cwd)), None)
+    if entry is None:
+        raise Refused("this exact command, in this directory, is not in the policy")
+    if os.path.basename(words[0]) not in ("ansible-playbook", "ssh", "kubectl", "helm") or NEVER.search(entry["run"]):
+        raise Refused("this kind of command always needs a human, even when it's listed")
+    # Otherwise the agent could edit a listed playbook and then run it.
+    trunk = policy.get("trunk", "origin/main")
+    status = run(["git", "status", "--porcelain"], cwd)
+    merged = run(["git", "merge-base", "--is-ancestor", "HEAD", trunk], cwd)
+    if status.returncode or status.stdout.strip() or merged.returncode:
+        raise Refused(f"listed commands only run from clean, merged code, and this checkout isn't on {trunk}")
+
+
+def autopilot(command, cwd):
+    """Return True when a human's policy covers this command. Raise Refused with the reason when it doesn't."""
+    policy = load_policy()
+    if policy is None:
+        return False
+    if re.search(r"[$`<>\n]", command):
+        raise Refused("autopilot only runs one plain command, without redirects, variables or substitution")
+    try:
+        parts = [p for p in segments(command)]
+    except ValueError:
+        raise Refused("the command can't be parsed")
+    if len(parts) != 1 or not parts[0]:
+        raise Refused("autopilot runs one command at a time")
+    words = parts[0]
+    if runs_today() >= policy["max_per_day"]:
+        raise Refused(f"the limit of {policy['max_per_day']} runs a day is reached")
+    if words[0] in ("tofu", "terraform"):
+        autopilot_apply(words[0], words[1:], cwd, policy)
+    else:
+        autopilot_command(words, cwd, policy)
+    try:
+        with open(CONFIG / "autopilot.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"time": int(time.time()), "dir": str(real(cwd)), "command": command}) + "\n")
+    except OSError:
+        raise Refused("the run can't be logged")
+    return True
+
+
+def touches_policy(tool, data):
+    """Only a human widens autopilot. The agent may read the files, and may create STOP."""
+    if tool != "Bash":
+        target = data.get("file_path") or data.get("notebook_path") or ""
+        return bool(target) and real(CONFIG) in real(target).parents and pathlib.Path(target).name != "context.md"
+    command = data.get("command", "")
+    if not re.search(r"autopilot\.(json|log)|pstack-infra/STOP|PSTACK_INFRA_CONFIG", command):
+        return False
+    try:
+        heads = [os.path.basename(p[0]) for p in segments(command) if p]
+    except ValueError:
+        return True
+    if heads == ["touch"] and "autopilot." not in command:
+        return False
+    return ">" in command or any(head not in READERS for head in heads)
+
+
 def main():
     if os.environ.get("PSTACK_INFRA_GUARD") == "off":
         return 0
     try:
-        command = json.load(sys.stdin)["tool_input"]["command"]
-    except (ValueError, KeyError, TypeError):
+        event = json.load(sys.stdin)
+        data = event["tool_input"]
+        tool = event.get("tool_name", "Bash")
+        if touches_policy(tool, data):
+            print("infra-guard blocked this: only a human changes what autopilot may do. "
+                  "Suggest the change and let the user make it.", file=sys.stderr)
+            return 2
+        command = data["command"]
+    except (ValueError, KeyError, TypeError, AttributeError):
         return 0
     reason = check(command)
     if reason is None:
         return 0
-    print(f"infra-guard blocked this: {reason}. Don't rephrase it to get past the guard. "
+    detail = ""
+    try:
+        if autopilot(command, event.get("cwd") or os.getcwd()):
+            return 0
+    except Refused as refused:
+        detail = f" Autopilot: {refused}."
+    print(f"infra-guard blocked this: {reason}.{detail} Don't rephrase it to get past the guard. "
           "Show the user the target, the effect and the exact command, and let them run it.", file=sys.stderr)
     return 2
 

@@ -262,12 +262,12 @@ def test_overrides_never_permit_an_apply():
 def test_playbooks_exist_and_readme_links_resolve():
     for name in ("infra-change", "state-refactor", "drift", "incident", "landscape"):
         assert (ROOT / f"skills/poteto-mode/playbooks/{name}.md").exists()
-    top = (ROOT / "README.md").read_text().split("<!-- infra:end -->")[0]
-    for link in re.findall(r"\]\(\./([^)]+)\)", top):
+    readme = (ROOT / "README.md").read_text()
+    for link in re.findall(r"\]\(\./([^)]+)\)", readme) + re.findall(r'(?:src|srcset)="([^"]+)"', readme):
         assert (ROOT / link).exists(), link
 
 
-INFRA_SKILLS = ["infra-safety", "infra-advice", "infra-docs", "opentofu", "ansible", "system-config", "ci-runners",
+INFRA_SKILLS = ["infra-safety", "infra-autopilot", "infra-advice", "infra-docs", "opentofu", "ansible", "system-config", "ci-runners",
                 "gpu-hosts", "access-management", "security-controls"]
 
 
@@ -359,3 +359,144 @@ def test_cleanup_only_acts_when_it_should(tmp_path):
                                   ["--older-than", "0h"], ["--older-than", "7 days"], ["--nope"]])
 def test_cleanup_rejects_bad_options(tmp_path, args):
     assert cleanup(tmp_path, "--apply", *args) == (2, [])
+
+
+# Autopilot: what a human listed runs, everything else stays blocked.
+
+def autopilot(config, command, cwd, tool="Bash", **data):
+    payload = {"tool_name": tool, "tool_input": {"command": command, **data} if tool == "Bash" else data, "cwd": str(cwd)}
+    clean = {k: v for k, v in os.environ.items() if k != "PSTACK_INFRA_GUARD"}
+    return subprocess.run([sys.executable, GUARD], input=json.dumps(payload), text=True, capture_output=True,
+                          env={**clean, "PSTACK_INFRA_CONFIG": str(config)})
+
+
+def write_policy(config, **policy):
+    config.mkdir(exist_ok=True)
+    (config / "autopilot.json").write_text(json.dumps({"max_per_day": 5, **policy}))
+
+
+@pytest.mark.skipif(not shutil.which("tofu"), reason="tofu not installed")
+def test_autopilot_applies_only_harmless_plans_in_listed_directories(tmp_path):
+    config, dev, prod = tmp_path / "config", tmp_path / "dev", tmp_path / "prod"
+    for folder in (dev, prod):
+        folder.mkdir()
+        (folder / "main.tf").write_text((ROOT / "examples/opentofu/main.tf").read_text())
+
+    def tofu(folder, *args):
+        done = subprocess.run(["tofu", *args], cwd=folder, text=True, capture_output=True)
+        assert done.returncode == 0, done.stderr
+
+    for folder in (dev, prod):
+        tofu(folder, "init")
+        tofu(folder, "plan", "-out=p")
+
+    assert autopilot(config, "tofu apply p", dev).returncode == 2  # no policy, so off
+    write_policy(config, tofu_apply=[{"dir": str(dev)}])
+    assert autopilot(config, "tofu apply p", dev).returncode == 0
+    assert autopilot(config, f"tofu -chdir={dev} apply -input=false p", tmp_path).returncode == 0
+    assert len((config / "autopilot.log").read_text().splitlines()) == 2
+
+    for command, cwd in [("tofu apply p", prod), (f"tofu -chdir={prod} apply p", dev), ("tofu apply", dev),
+                         ("tofu apply -auto-approve", dev), ("tofu apply missing", dev), ("tofu apply p && echo ok", dev),
+                         ("tofu apply p; tofu destroy", dev), ("X=1 tofu apply p", dev), ("tofu apply $PLAN", dev),
+                         ("tofu apply -target=x p", dev), ("tofu destroy", dev), ("tofu state rm x", dev),
+                         ("sudo tofu apply p", dev), ("bash -c 'tofu apply p'", dev)]:
+        assert autopilot(config, command, cwd).returncode == 2, command
+
+    tofu(dev, "apply", "p")
+    text = (dev / "main.tf").read_text()
+    (dev / "main.tf").write_text(text.replace('["api", "worker"]', '["api"]'))
+    tofu(dev, "plan", "-out=p")
+    blocked = autopilot(config, "tofu apply p", dev)
+    assert blocked.returncode == 2 and "destroy" in blocked.stderr
+
+    (dev / "main.tf").write_text(text.replace('["api", "worker"]', '["api", "worker", "cron"]'))
+    tofu(dev, "plan", "-out=p")
+    assert autopilot(config, "tofu apply p", dev).returncode == 0
+    tofu(dev, "workspace", "new", "other")
+    tofu(dev, "workspace", "select", "default")
+    blocked = autopilot(config, "tofu apply p", dev)
+    assert blocked.returncode == 2 and "other" in blocked.stderr
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    (repo / "clean.yml").write_text("- hosts: runners\n")
+    git("add", "-A")
+    git("commit", "-m", "x")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo, git
+
+
+CLEAN = "ansible-playbook -i dev clean.yml --limit runners"
+
+
+def test_autopilot_runs_listed_commands_from_merged_code(tmp_path, checkout):
+    config = tmp_path / "config"
+    repo, git = checkout
+    write_policy(config, commands=[{"dir": str(repo), "run": CLEAN}])
+    assert autopilot(config, CLEAN, repo).returncode == 0
+    assert autopilot(config, CLEAN.replace("runners", "all"), repo).returncode == 2
+    assert autopilot(config, CLEAN + " -e x=1", repo).returncode == 2
+    assert autopilot(config, CLEAN, tmp_path).returncode == 2
+    (repo / "clean.yml").write_text("- hosts: all\n")
+    assert autopilot(config, CLEAN, repo).returncode == 2
+    git("commit", "-am", "not merged")
+    assert autopilot(config, CLEAN, repo).returncode == 2
+
+
+@pytest.mark.parametrize("command", [
+    "ssh nas rm -rf /data", "ssh gpu-1 'sudo apt-get install linux-image-generic'", "ssh gpu-1 sudo dkms install x",
+    "kubectl delete pod x", "helm uninstall web", "az vm delete -n x", "gh repo delete acme/x --yes",
+    "tofu destroy", "tofu state rm x", "ssh runner-1 docker system prune -af --volumes", "ssh h sudo userdel bob",
+])
+def test_some_commands_never_run_on_autopilot(tmp_path, checkout, command):
+    config = tmp_path / "config"
+    write_policy(config, commands=[{"dir": str(checkout[0]), "run": command}])
+    assert autopilot(config, command, checkout[0]).returncode == 2
+
+
+def test_autopilot_stop_limit_and_bad_policy(tmp_path, checkout):
+    config, repo = tmp_path / "config", checkout[0]
+    entry = [{"dir": str(repo), "run": CLEAN}]
+    write_policy(config, max_per_day=1, commands=entry)
+    assert autopilot(config, CLEAN, repo).returncode == 0
+    assert "limit" in autopilot(config, CLEAN, repo).stderr
+    write_policy(config, commands=entry)
+    (config / "STOP").touch()
+    assert "stopped" in autopilot(config, CLEAN, repo).stderr
+    (config / "STOP").unlink()
+    assert autopilot(config, CLEAN, repo).returncode == 0
+    for bad in ("{", "[]", "{}", '{"max_per_day": "9"}', '{"max_per_day": 5, "everything": true}',
+                '{"max_per_day": 5, "commands": [{"run": "x"}]}'):
+        (config / "autopilot.json").write_text(bad)
+        assert "not a valid policy" in autopilot(config, CLEAN, repo).stderr, bad
+
+
+def test_only_a_human_changes_the_policy(tmp_path):
+    config = tmp_path / "pstack-infra"
+    write_policy(config)
+    policy = config / "autopilot.json"
+    for command in (f"echo x > {policy}", f"rm {config}/STOP", f"sed -i s/5/99/ {policy}", f"cp a {policy}", f"rm {config}/autopilot.log",
+                    f"cat {policy} | tee {policy}", "export PSTACK_INFRA_CONFIG=/tmp/x"):
+        assert autopilot(config, command, tmp_path).returncode == 2, command
+    for command in (f"cat {policy}", f"jq . {policy}", f"tail {config}/autopilot.log", f"touch {config}/STOP"):
+        assert autopilot(config, command, tmp_path).returncode == 0, command
+    for tool in ("Write", "Edit"):
+        assert autopilot(config, "", tmp_path, tool, file_path=str(policy)).returncode == 2
+        assert autopilot(config, "", tmp_path, tool, file_path=str(config / "context.md")).returncode == 0
+        assert autopilot(config, "", tmp_path, tool, file_path=str(tmp_path / "main.tf")).returncode == 0
+
+
+def test_example_policy_is_valid(tmp_path, checkout):
+    example = json.loads((ROOT / "skills/infra-autopilot/templates/autopilot.example.json").read_text())
+    config = tmp_path / "config"
+    write_policy(config, **example)
+    assert "not in the policy" in autopilot(config, CLEAN, checkout[0]).stderr

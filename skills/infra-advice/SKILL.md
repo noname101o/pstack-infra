@@ -36,6 +36,10 @@ The context file lists what the engineer decides alone. Without one, treat these
 
 Prefer a good reversible choice today to a perfect one next month. An irreversible choice deserves the month.
 
+## Automate it?
+
+Automate what can be undone, has a small effect and leaves a trace. Use a script when the steps never vary, and **infra-autopilot** when they need judgment. Keep a human on the rest.
+
 ## Be exact
 
 Don't invent flags, API fields, YAML keys, or what a licence includes. Look it up in the vendor's documentation and link it, or say you aren't sure. Licence tiers change, so check them every time. Mark assumptions as assumptions, and carry on unless being wrong would be costly.

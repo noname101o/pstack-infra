@@ -1,0 +1,11 @@
+{
+  "max_per_day": 10,
+  "trunk": "origin/main",
+  "tofu_apply": [
+    { "dir": "~/infra/envs/dev", "workspaces": ["default"] }
+  ],
+  "commands": [
+    { "dir": "~/infra", "run": "ansible-playbook -i inventories/dev playbooks/runner-cleanup.yml --limit runners" },
+    { "dir": "~/infra", "run": "ssh ci-runner-1 sudo systemctl restart actions-runner" }
+  ]
+}

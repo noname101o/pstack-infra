@@ -14,4 +14,6 @@ python3 -m pytest tests
 
 Use a full clone. A shallow one changes the hashes.
 
-Upstream files edited here: the top of `README.md`, `.gitignore`, `skills/poteto-mode/SKILL.md`, `skills/poteto-mode/worker.md`, `skills/poteto-help/SKILL.md`, and one adapter line under the title of each skill that uses Cursor names. In a conflict, take upstream's meaning and keep the infra lines. Then reread the Autonomy section of `poteto-mode` for new wording that would permit an apply.
+`README.md` is this repo's own. When it conflicts, keep ours: `git checkout --ours README.md`.
+
+Other upstream files edited here: `.gitignore`, `skills/poteto-mode/SKILL.md`, `skills/poteto-mode/worker.md`, `skills/poteto-help/SKILL.md`, and one adapter line under the title of each skill that uses Cursor names. In a conflict, take upstream's meaning and keep the infra lines. Then reread the Autonomy section of `poteto-mode` for new wording that would permit an apply.

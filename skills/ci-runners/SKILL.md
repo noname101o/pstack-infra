@@ -17,7 +17,7 @@ Read **infra-safety** first. Runners execute other people's code with your netwo
 
 Know its limit: Docker's `until` filter goes by when an image was **built**, not when it was last used. An old base image goes if no container uses it, which costs a fresh pull. An image that exists only on that runner is gone for good. Label those `keep` or push them.
 
-This is a fixed-rule job, so use the script and not an agent.
+This is a fixed-rule job, so run the script on a timer and not through an agent. An agent on autopilot fits what a fixed rule can't judge, such as finding out why the disk keeps filling up.
 
 ## Clean runners
 

@@ -29,7 +29,7 @@ The remaining triggers live only here:
 - PR status → the **Babysit** playbook, not Cursor's built-in babysit skill. Landing a green stack → the **Shipping** playbook.
 - Bot review comments → judge each on its merits.
 - Long or unattended work → **show-me-your-work**.
-- OpenTofu or Terraform → **opentofu**. Playbooks and roles → **ansible**. Shell scripts, systemd, SSH, firewall → **system-config**. Runners and workflows → **ci-runners**. GPU drivers and kernels → **gpu-hosts**. Who can do what → **access-management**. Logging, backups, audits → **security-controls**. All of these start with **infra-safety**.
+- OpenTofu or Terraform → **opentofu**. Playbooks and roles → **ansible**. Shell scripts, systemd, SSH, firewall → **system-config**. Runners and workflows → **ci-runners**. GPU drivers and kernels → **gpu-hosts**. Who can do what → **access-management**. Logging, backups, audits → **security-controls**. Unattended or scheduled infra work → **infra-autopilot**. All of these start with **infra-safety**.
 - What to do first, or build against buy → **infra-advice**. Runbooks, inventories, postmortems → **infra-docs**.
 
 ## Principles
@@ -81,7 +81,7 @@ Read the leaf skill in full for any principle you apply. Each entry names when i
 
 **Always pause** for irreversible writes: force-push to shared branches, deploys, data deletion, customer messages.
 
-**Infra is stricter.** Before touching OpenTofu, Terraform, Ansible, a cluster, a cloud account, access rights or a live host, read the **infra-safety** skill. Its limits hold under every session override below. Merging is a deploy when CI applies on merge.
+**Infra is stricter.** Before touching OpenTofu, Terraform, Ansible, a cluster, a cloud account, access rights or a live host, read the **infra-safety** skill. Its limits hold under every session override below. Where a human turned autopilot on, finish the job without asking, per **infra-autopilot**. Merging is a deploy when CI applies on merge.
 
 **Session overrides:** "Don't stop" / "going to bed" / "run until done" / "be fully autonomous" → keep going.
 
